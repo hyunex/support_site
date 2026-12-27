@@ -17,6 +17,15 @@ from curl_cffi.requests import BrowserType
 default_headers: dict | None = None
 
 
+def _get_session_thread() -> str | None:
+    """gevent monkey patch가 적용된 프로세스이면 'gevent', 아니면 None(기본 동작)"""
+    try:
+        from gevent import monkey
+        return 'gevent' if monkey.is_module_patched('socket') else None
+    except ImportError:
+        return None
+
+
 class SiteUtil(object):
 
     session: curl_requests.Session | None = None
@@ -24,7 +33,8 @@ class SiteUtil(object):
 
     @classmethod
     def initialize(cls, common_headers: str = None, loose_match_shows: str = None) -> None:
-        cls.session = curl_requests.Session(impersonate=_get_latest_chrome())
+        # gevent 환경에서는 thread='gevent'가 없으면 요청 1건이 끝날 때까지 프로세스 전체가 멈춤
+        cls.session = curl_requests.Session(impersonate=_get_latest_chrome(), thread=_get_session_thread())
         logger.debug('Request session has been initialized.')
         global default_headers
         default_headers = _get_default_headers(common_headers)

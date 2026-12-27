@@ -1,4 +1,5 @@
 import re
+import threading
 import time
 import urllib.parse
 from datetime import datetime
@@ -14,6 +15,32 @@ from .setup import *
 from .site_util import SiteUtil, get_default_headers
 
 
+class RequestLimiter:
+    """프로세스 전체에서 동시에 보내는 요청 수를 제한. slow_down() 후에는 재시작할 때까지 1개씩만 보냄"""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.active = 0
+        self.condition = threading.Condition()
+
+    def __enter__(self) -> None:
+        with self.condition:
+            while self.active >= self.limit:
+                self.condition.wait()
+            self.active += 1
+
+    def __exit__(self, *args) -> None:
+        with self.condition:
+            self.active -= 1
+            self.condition.notify_all()
+
+    def slow_down(self) -> bool:
+        with self.condition:
+            changed = self.limit > 1
+            self.limit = 1
+        return changed
+
+
 class SiteDaum(object):
     _daum_cookie = None
     _use_proxy = None
@@ -22,6 +49,8 @@ class SiteDaum(object):
     site_name = 'daum'
     default_headers = {}
     default_timeout = 5
+    # 동시 요청이 많으면 캡차가 발생할 수 있으므로 제한
+    limiter = RequestLimiter(3)
 
     site_base_url = 'https://search.daum.net'
     site_char = 'D'
@@ -49,8 +78,12 @@ class SiteDaum(object):
 
     @classmethod
     def get_tree(cls, url: str) -> HtmlElement:
-        doc = SiteUtil.get_tree(url, proxy_url=cls._proxy_url, headers=cls.default_headers, cookies=cls._daum_cookie, timeout=cls.default_timeout)
-        cls.is_duam_captcha(doc)
+        with cls.limiter:
+            doc = SiteUtil.get_tree(url, proxy_url=cls._proxy_url, headers=cls.default_headers, cookies=cls._daum_cookie, timeout=cls.default_timeout)
+        if cls.is_duam_captcha(doc):
+            logger.error(f"Daum 캡차 감지: {url}")
+            if cls.limiter.slow_down():
+                logger.error("Daum 동시 요청을 1개로 줄입니다. (재시작하면 원래대로)")
         return doc
 
     redirect_pattern = re.compile(r"location\.(replace|assign|href\s?=).?[\"'](.+?)[\"'].?")
