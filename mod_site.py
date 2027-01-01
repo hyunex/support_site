@@ -29,6 +29,7 @@ class ModuleSite(PluginModuleBase):
         'site_wavve_credential_ttl' : '21600',
         'site_wavve_credential_cooldown' : '600',
         'site_wavve_credential_auto_refresh' : 'True',
+        'site_wavve_profile_lock_password' : '',
         'site_daum_cookie' : '',
         'site_daum_use_proxy' : 'False',
         'site_daum_proxy_url' : '',
@@ -113,7 +114,11 @@ class ModuleSite(PluginModuleBase):
         elif command == 'wavve_login':
             try:
                 from . import SupportWavve
+                from .wavve_lock import WavveProfileLock
                 P.ModelSetting.set('site_wavve_credentials', arg1)
+                if arg2 is not None:
+                    P.ModelSetting.set('site_wavve_profile_lock_password', arg2.strip())
+                WavveProfileLock.configure(SupportWavve, P.ModelSetting.get('site_wavve_profile_lock_password'))
                 success = []
                 failed = []
                 for name in SupportWavve.api.accounts:
@@ -287,6 +292,8 @@ class ModuleSite(PluginModuleBase):
 
     def __wavve_init(self):
         from . import SupportWavve
+        from .wavve_lock import WavveProfileLock
+        WavveProfileLock.configure(SupportWavve, P.ModelSetting.get('site_wavve_profile_lock_password'))
         SupportWavve.initialize(
             P.ModelSetting.get('site_wavve_credentials'),
             P.ModelSetting.get_list('site_wavve_patterns_episode'),
