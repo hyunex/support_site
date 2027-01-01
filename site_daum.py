@@ -15,58 +15,32 @@ from .setup import *
 from .site_util import SiteUtil, get_default_headers
 
 
-class RequestLimiter:
-    """프로세스 전체에서 동시에 보내는 요청 수를 제한
+class CaptchaPause:
+    """캡차가 감지되면 pause초 동안 Daum 요청을 멈춰 프록시(WARP)의 IP가 바뀔 시간을 줌
 
-    캡차가 감지되면 1개씩만 보내다가, recovery초 동안 캡차가 없으면 원래 개수로 되돌림.
-    프록시(WARP)를 쓰면 캡차 감지 후 pause초 동안 요청을 멈춰 IP가 바뀔 시간을 줌. 캡차가 풀리지 않을 때
-    계속 멈추는 일이 없도록 한 번 멈춘 뒤에는 pause_interval초가 지나야 다시 멈춤.
+    캡차가 풀리지 않을 때 계속 멈추는 일이 없도록 한 번 멈춘 뒤에는 pause_interval초가 지나야 다시 멈춤.
+    동시 요청 수는 여기서 제한하지 않고 SiteUtil의 전역 설정을 따름.
     """
 
-    def __init__(self, limit: int, recovery: float = 600, pause: float = 15, pause_interval: float = 75) -> None:
-        self.max_limit = limit
-        self.limit = limit
-        self.recovery = recovery
+    def __init__(self, pause: float = 15, pause_interval: float = 75) -> None:
         self.pause = pause
         self.pause_interval = pause_interval
-        self.active = 0
-        self.last_captcha = 0.0
         self.paused_at = None
-        self.condition = threading.Condition()
+        self.lock = threading.Lock()
 
-    def __enter__(self) -> None:
-        with self.condition:
-            while True:
-                now = time.monotonic()
-                if self.limit < self.max_limit and now - self.last_captcha >= self.recovery:
-                    self.limit = self.max_limit
-                    self.condition.notify_all()
-                    logger.info(f"Daum 캡차가 {self.recovery / 60:g}분 동안 없어 동시 요청을 {self.limit}개로 되돌립니다.")
-                remaining = self.pause_remaining(now)
-                if remaining <= 0 and self.active < self.limit:
-                    break
-                self.condition.wait(remaining if remaining > 0 else None)
-            self.active += 1
+    def remaining(self) -> float:
+        return 0 if self.paused_at is None else self.paused_at + self.pause - time.monotonic()
 
-    def __exit__(self, *args) -> None:
-        with self.condition:
-            self.active -= 1
-            self.condition.notify_all()
+    def wait(self) -> None:
+        while (remaining := self.remaining()) > 0:
+            time.sleep(remaining)
 
-    def pause_remaining(self, now: float) -> float:
-        return 0 if self.paused_at is None else self.paused_at + self.pause - now
-
-    def captcha_detected(self, can_pause: bool) -> bool:
-        """동시 요청을 1개로 줄임. 잠시 멈춘 뒤 다시 요청해 볼 만하면 True"""
-        with self.condition:
-            now = self.last_captcha = time.monotonic()
-            if self.limit > 1:
-                self.limit = 1
-                logger.error(f"Daum 동시 요청을 1개로 줄입니다. (캡차가 {self.recovery / 60:g}분 동안 없으면 {self.max_limit}개로 복귀)")
-            if not can_pause:
-                return False
-            if self.pause_remaining(now) > 0:
+    def captcha_detected(self) -> bool:
+        """잠시 멈춘 뒤 다시 요청해 볼 만하면 True"""
+        with self.lock:
+            if self.remaining() > 0:
                 return True
+            now = time.monotonic()
             if self.paused_at is not None and now - self.paused_at < self.pause_interval:
                 return False
             self.paused_at = now
@@ -82,8 +56,7 @@ class SiteDaum(object):
     site_name = 'daum'
     default_headers = {}
     default_timeout = 5
-    # 동시 요청이 많으면 캡차가 발생할 수 있으므로 제한
-    limiter = RequestLimiter(3)
+    captcha_pause = CaptchaPause()
 
     site_base_url = 'https://search.daum.net'
     site_char = 'D'
@@ -114,19 +87,18 @@ class SiteDaum(object):
         doc = cls._request_tree(url)
         if cls.is_duam_captcha(doc):
             logger.error(f"Daum 캡차 감지: {url}")
-            if cls.limiter.captcha_detected(can_pause=bool(cls._proxy_url)):
+            if cls._proxy_url and cls.captcha_pause.captcha_detected():
                 doc = cls._request_tree(url)
                 if cls.is_duam_captcha(doc):
                     logger.error(f"Daum 캡차 감지(재시도): {url}")
-                    cls.limiter.captcha_detected(can_pause=False)
                 else:
                     logger.info(f"Daum 캡차 해제 후 재시도 성공: {url}")
         return doc
 
     @classmethod
     def _request_tree(cls, url: str) -> HtmlElement:
-        with cls.limiter:
-            return SiteUtil.get_tree(url, proxy_url=cls._proxy_url, headers=cls.default_headers, cookies=cls._daum_cookie, timeout=cls.default_timeout)
+        cls.captcha_pause.wait()
+        return SiteUtil.get_tree(url, proxy_url=cls._proxy_url, headers=cls.default_headers, cookies=cls._daum_cookie, timeout=cls.default_timeout)
 
     redirect_pattern = re.compile(r"location\.(replace|assign|href\s?=).?[\"'](.+?)[\"'].?")
 
